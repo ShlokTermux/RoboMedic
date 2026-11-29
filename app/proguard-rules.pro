@@ -1,0 +1,3 @@
+-keep class com.msj.proj.one.ai.LlamaEngine { *; }
+-keep class org.tensorflow.lite.** { *; }
+-keep class com.hoho.android.usbserial.** { *; }
