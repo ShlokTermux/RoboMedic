@@ -102,7 +102,4 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
-    // Offline Vosk STT (Indian English)
-    implementation("net.java.dev.jna:jna:5.15.0@aar")
-    implementation("com.alphacephei:vosk-android:0.3.47@aar")
 }

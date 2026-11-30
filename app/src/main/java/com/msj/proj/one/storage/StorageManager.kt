@@ -18,6 +18,7 @@ class StorageManager(private val context: Context) {
         const val QWEN_MODEL_NAME = "qwen3-0.6b-q4_k_m.gguf"
         const val EFFICIENTDET_MODEL_NAME = "efficientdet_lite2_int8.tflite"
         const val ARDUINO_INO_NAME = "robo_medic.ino"
+        const val STT_KEY_FILE = "gemini_stt_key.txt"
     }
 
     fun getBaseDir(): File {
@@ -56,6 +57,7 @@ class StorageManager(private val context: Context) {
         }
         copyBundledArduinoAsset(File(base, "$DIR_ARDUINO/$ARDUINO_INO_NAME"))
         writeLlamaConfigJson(File(base, "$DIR_LLAMA/llama_config.json"))
+        ensureSttKeyFile(File(base, STT_KEY_FILE))
         return base
     }
 
@@ -79,6 +81,25 @@ class StorageManager(private val context: Context) {
     }
 
     fun getLogsDir(): File = File(getBaseDir(), DIR_LOGS).apply { if (!exists()) mkdirs() }
+
+    fun getSttApiKey(): String {
+        val f = File(getBaseDir(), STT_KEY_FILE)
+        ensureSttKeyFile(f)
+        return try {
+            f.readLines().firstOrNull { it.trim().isNotEmpty() && !it.trim().startsWith("#") }?.trim().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun ensureSttKeyFile(dest: File) {
+        try {
+            if (!dest.exists()) {
+                dest.parentFile?.mkdirs()
+                dest.writeText("PASTE_YOUR_GEMINI_STT_KEY_HERE\n")
+            }
+        } catch (_: Exception) {}
+    }
 
     fun getVoskModelDir(): File {
         val dir = File(getBaseDir(), DIR_VOSK).apply { if (!exists()) mkdirs() }
