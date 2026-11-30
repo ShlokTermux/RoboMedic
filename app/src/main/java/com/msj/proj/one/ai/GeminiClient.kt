@@ -30,7 +30,7 @@ class GeminiClient(private val context: Context) {
         private const val KEY_FB1 = "api_key_fb1"
         private const val KEY_FB2 = "api_key_fb2"
         private const val ENDPOINT =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
     }
 
     private val client = OkHttpClient.Builder()
@@ -144,7 +144,7 @@ class GeminiClient(private val context: Context) {
                 )
 
                 val request = Request.Builder()
-                    .url("$ENDPOINT?key=$apiKey")
+                    .url("$ENDPOINT?key=$apiKey").addHeader("x-goog-api-key", apiKey)
                     .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
                     .build()
 
