@@ -24,6 +24,15 @@
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <queries>
+     <intent>
+         <action android:name="android.speech.RecognitionService" />
+     </intent>
+     <intent>
+         <action android:name="android.intent.action.TTS_SERVICE" />
+     </intent>
+ </queries>
+    
 
     <application
         android:allowBackup="true"
