@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.sqrt
 
 class SpeechManager(
     private val context: Context,
@@ -41,7 +42,10 @@ class SpeechManager(
         .build()
 
     @Volatile private var webSocket: WebSocket? = null
+    @Volatile private var wsConnecting = false
     @Volatile private var wsReady = false
+    @Volatile private var consecutiveFailures = 0
+    @Volatile private var lastConnectAttemptMs = 0L
     @Volatile private var audioRecord: AudioRecord? = null
 
     @Volatile var isRunning: Boolean = false
@@ -82,6 +86,7 @@ class SpeechManager(
     fun startLoop() {
         if (isRunning) return
         isRunning = true
+        consecutiveFailures = 0
         executor.execute { runLiveTranscribeLoop() }
     }
 
@@ -89,6 +94,7 @@ class SpeechManager(
         isRunning = false
         isListeningActive = false
         wsReady = false
+        wsConnecting = false
         try { webSocket?.close(1000, "Stopped") } catch (_: Exception) {}
         webSocket = null
         try { audioRecord?.stop() } catch (_: Exception) {}
@@ -111,7 +117,9 @@ class SpeechManager(
     }
 
     private fun openLiveSocket(apiKey: String) {
+        wsConnecting = true
         wsReady = false
+        lastConnectAttemptMs = System.currentTimeMillis()
         try { webSocket?.close(1000, "Reconnect") } catch (_: Exception) {}
 
         val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
@@ -122,11 +130,6 @@ class SpeechManager(
 
         webSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                val vocab = JSONArray(listOf(
-                    "hey robo medic", "robo medic", "follow me", "come here",
-                    "stop", "check my posture", "throw trash", "what is this",
-                    "remind me", "medicine"
-                ))
                 val setup = JSONObject().put("setup", JSONObject()
                     .put("model", "models/gemini-3.5-transcribe-live")
                     .put("generationConfig", JSONObject()
@@ -134,12 +137,9 @@ class SpeechManager(
                     )
                     .put("inputAudioTranscription", JSONObject()
                         .put("languageCodes", JSONArray().put("en-IN"))
-                        .put("customVocabulary", vocab)
                     )
                 )
                 ws.send(setup.toString())
-                wsReady = true
-                onLog("Gemini 3.5 Transcribe Live connected (en-IN)")
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
@@ -151,12 +151,19 @@ class SpeechManager(
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                wsConnecting = false
                 wsReady = false
-                onLog("Live STT error: ${t.message ?: response?.message ?: "unknown"}")
+                consecutiveFailures++
+                onLog("Live STT failed (${consecutiveFailures}/3): ${t.message ?: response?.message ?: "error"}")
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                wsConnecting = false
                 wsReady = false
+                if (code != 1000) {
+                    consecutiveFailures++
+                    onLog("Live STT closed ($code): $reason")
+                }
             }
         })
     }
@@ -164,6 +171,17 @@ class SpeechManager(
     private fun handleServerMessage(raw: String) {
         try {
             val root = JSONObject(raw)
+            if (root.has("setupComplete")) {
+                wsConnecting = false
+                wsReady = true
+                consecutiveFailures = 0
+                onLog("Gemini 3.5 Transcribe Live ready (en-IN)")
+                return
+            }
+            if (root.has("error")) {
+                onLog("Live STT API error: ${root.opt("error")}")
+                return
+            }
             val sc = root.optJSONObject("serverContent") ?: return
             val finalTx = sc.optJSONObject("inputTranscription")?.optString("text", "")?.trim().orEmpty()
             if (finalTx.isNotEmpty()) {
@@ -176,8 +194,8 @@ class SpeechManager(
     @SuppressLint("MissingPermission")
     private fun runLiveTranscribeLoop() {
         val apiKey = StorageManager(context).getSttApiKey()
-        if (apiKey.isBlank()) {
-            onLog("Missing key in Documents/RoboMedic/gemini_stt_key.txt")
+        if (apiKey.isBlank() || apiKey.startsWith("PASTE_")) {
+            onLog("Paste your key in Documents/RoboMedic/gemini_stt_key.txt")
             isRunning = false
             return
         }
@@ -204,43 +222,72 @@ class SpeechManager(
             recorder.startRecording()
             isListeningActive = true
 
-            // 100ms frames at 16kHz mono (1600 samples = 3200 bytes)
-            val samples = ShortArray(1600)
+            val samples = ShortArray(1600) // 100ms at 16kHz
             val pcmBytes = ByteArray(3200)
             var sessionStartMs = 0L
+            var lastSpeechMs = 0L
+            var sentSpeechChunk = false
 
             while (isRunning) {
+                if (consecutiveFailures >= 3) {
+                    onLog("Live STT paused after 3 errors. Check key/network and restart.")
+                    isRunning = false
+                    break
+                }
+
                 val now = System.currentTimeMillis()
-                // Live API sessions cap at 10 min; refresh cleanly at 9 min
-                if (!wsReady || (now - sessionStartMs > 540_000L)) {
+                if (!wsReady && !wsConnecting && (now - lastConnectAttemptMs > 5000L)) {
                     openLiveSocket(apiKey)
                     sessionStartMs = now
-                    Thread.sleep(400)
-                    continue
+                } else if (wsReady && (now - sessionStartMs > 540_000L)) {
+                    // Refresh single stream cleanly before 10-min Live API cap
+                    openLiveSocket(apiKey)
+                    sessionStartMs = now
                 }
 
                 val read = recorder.read(samples, 0, samples.size)
                 if (read <= 0 || isSpeaking || !wsReady) continue
 
+                // Local RMS VAD so silence does not waste tokens
+                var sumSq = 0.0
                 for (i in 0 until read) {
-                    val v = samples[i].toInt()
-                    pcmBytes[i * 2] = (v and 0xFF).toByte()
-                    pcmBytes[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+                    val v = samples[i].toDouble()
+                    sumSq += v * v
                 }
-                val b64 = Base64.encodeToString(pcmBytes, 0, read * 2, Base64.NO_WRAP)
-                val payload = JSONObject().put("realtimeInput", JSONObject()
-                    .put("audio", JSONObject()
-                        .put("data", b64)
-                        .put("mimeType", "audio/pcm;rate=16000")
+                val rms = sqrt(sumSq / read)
+                if (rms > 350.0) {
+                    lastSpeechMs = now
+                }
+
+                if (now - lastSpeechMs <= 1200L) {
+                    for (i in 0 until read) {
+                        val v = samples[i].toInt()
+                        pcmBytes[i * 2] = (v and 0xFF).toByte()
+                        pcmBytes[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+                    }
+                    val b64 = Base64.encodeToString(pcmBytes, 0, read * 2, Base64.NO_WRAP)
+                    val payload = JSONObject().put("realtimeInput", JSONObject()
+                        .put("audio", JSONObject()
+                            .put("data", b64)
+                            .put("mimeType", "audio/pcm;rate=16000")
+                        )
                     )
-                )
-                webSocket?.send(payload.toString())
+                    webSocket?.send(payload.toString())
+                    sentSpeechChunk = true
+                } else if (sentSpeechChunk) {
+                    // Signal immediate turn finalization when speaker pauses
+                    webSocket?.send(JSONObject().put("realtimeInput", JSONObject()
+                        .put("audioStreamEnd", true)
+                    ).toString())
+                    sentSpeechChunk = false
+                }
             }
         } catch (e: Exception) {
             onLog("Live STT loop error: ${e.message}")
         } finally {
             isListeningActive = false
             wsReady = false
+            wsConnecting = false
             try { webSocket?.close(1000, "Done") } catch (_: Exception) {}
             try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
             audioRecord = null
