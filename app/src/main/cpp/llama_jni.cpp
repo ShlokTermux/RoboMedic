@@ -140,13 +140,9 @@ Java_com_msj_proj_one_ai_LlamaEngine_nativeLoadModel(
     cparams.n_threads = n_threads > 0 ? n_threads : 4;
     cparams.n_threads_batch = cparams.n_threads;
 
-    if constexpr (has_flash_attn_bool<llama_context_params>::value) {
-        cparams.flash_attn = (flash_attn == JNI_TRUE);
-    } else if constexpr (has_flash_attn_type<llama_context_params>::value) {
-        cparams.flash_attn_type = (flash_attn == JNI_TRUE)
-            ? LLAMA_FLASH_ATTN_TYPE_ENABLED
-            : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    }
+    cparams.flash_attn_type = (flash_attn == JNI_TRUE)
+        ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+        : LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
     g_ctx = llama_init_from_model(g_model, cparams);
     if (!g_ctx) {
@@ -217,6 +213,7 @@ Java_com_msj_proj_one_ai_LlamaEngine_nativeGenerate(
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
 
     llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+        llama_vocab_n_tokens(g_vocab),
         repeat_last_n > 0 ? repeat_last_n : 64,
         repeat_penalty,
         0.0f,
