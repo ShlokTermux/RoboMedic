@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Arduino UNO R3 (Official ATmega16U2) -->
+    <usb-device vendor-id="9025" />
+    <!-- CH340 / CH341 USB-Serial -->
+    <usb-device vendor-id="6790" />
+    <!-- Silicon Labs CP2102 -->
+    <usb-device vendor-id="4292" />
+    <!-- FTDI FT232R -->
+    <usb-device vendor-id="1027" />
+</resources>

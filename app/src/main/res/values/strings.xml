@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RoboMedic</string>
+    <string name="menu_title">ROBOMEDIC MENU</string>
+    <string name="api_keys_header">GEMINI 2.5 FLASH-LITE API KEYS</string>
+    <string name="arduino_code_header">ARDUINO UNO R3 CODE (robo_medic.ino)</string>
+    <string name="circuits_header">ALL CIRCUIT CONNECTIONS</string>
+</resources>
