@@ -31,7 +31,6 @@ class PersonDetector {
     private var inputWidth: Int = 448
     private var inputHeight: Int = 448
     private var modelFileRef: File? = null
-    private var lastErr: String = ""
 
     fun load(modelFile: File): Boolean {
         unload()
@@ -59,12 +58,50 @@ class PersonDetector {
             interpreter = interp
             activeDelegate = delegate
             delegateLabel = mode
-            lastErr = ""
             true
-        } catch (t: Throwable) {
-            lastErr = t.message?.take(24) ?: "initErr"
+        } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun readTensorAsFloats(interp: Interpreter, idx: Int, buf: ByteBuffer): FloatArray {
+        buf.rewind()
+        val t = interp.getOutputTensor(idx)
+        val n = t.numElements()
+        val out = FloatArray(n)
+        when (t.dataType()) {
+            DataType.FLOAT32 -> {
+                val fb = buf.asFloatBuffer()
+                for (i in 0 until n) out[i] = fb.get(i)
+            }
+            DataType.INT32 -> {
+                val ib = buf.asIntBuffer()
+                for (i in 0 until n) out[i] = ib.get(i).toFloat()
+            }
+            DataType.UINT8 -> {
+                val q = t.quantizationParams()
+                val scale = if (q.scale == 0f) 1f else q.scale
+                val zp = q.zeroPoint
+                for (i in 0 until n) {
+                    val u = buf.get(i).toInt() and 0xFF
+                    out[i] = (u - zp) * scale
+                }
+            }
+            DataType.INT8 -> {
+                val q = t.quantizationParams()
+                val scale = if (q.scale == 0f) 1f else q.scale
+                val zp = q.zeroPoint
+                for (i in 0 until n) {
+                    val v = buf.get(i).toInt()
+                    out[i] = (v - zp) * scale
+                }
+            }
+            else -> {
+                val fb = buf.asFloatBuffer()
+                for (i in 0 until n) out[i] = fb.get(i)
+            }
+        }
+        return out
     }
 
     fun detectPerson(bitmap: Bitmap): DetectionResult {
@@ -82,63 +119,61 @@ class PersonDetector {
 
             val outCount = interp.outputTensorCount
             val outputs = HashMap<Int, Any>()
-            var locIdx = 0
-            var clsIdx = 1
-            var scrIdx = 2
-            var cntIdx = 3
-            var maxDet = 25
-
+            val buffers = HashMap<Int, ByteBuffer>()
             for (idx in 0 until outCount) {
                 val t = interp.getOutputTensor(idx)
-                val sh = t.shape()
-                val name = t.name().lowercase()
-                when {
-                    sh.size == 3 && sh[2] == 4 -> {
-                        locIdx = idx
-                        maxDet = sh[1]
-                        outputs[idx] = Array(1) { Array(maxDet) { FloatArray(4) } }
-                    }
-                    sh.size == 1 && sh[0] == 1 -> {
-                        cntIdx = idx
-                        outputs[idx] = FloatArray(1)
-                    }
-                    sh.size == 2 -> {
-                        maxDet = sh[1]
-                        outputs[idx] = Array(1) { FloatArray(maxDet) }
-                        if (name.contains("class") || name.contains("categor")) clsIdx = idx
-                        else if (name.contains("score")) scrIdx = idx
-                    }
-                }
-            }
-
-            if (outputs.size < 4) {
-                outputs[0] = Array(1) { Array(maxDet) { FloatArray(4) } }
-                outputs[1] = Array(1) { FloatArray(maxDet) }
-                outputs[2] = Array(1) { FloatArray(maxDet) }
-                outputs[3] = FloatArray(1)
+                val b = ByteBuffer.allocateDirect(t.numBytes()).order(ByteOrder.nativeOrder())
+                buffers[idx] = b
+                outputs[idx] = b
             }
 
             interp.runForMultipleInputsOutputs(arrayOf(inputBuffer), outputs)
 
-            @Suppress("UNCHECKED_CAST")
-            val locations = outputs[locIdx] as Array<Array<FloatArray>>
-            @Suppress("UNCHECKED_CAST")
-            val classes = outputs[clsIdx] as Array<FloatArray>
-            @Suppress("UNCHECKED_CAST")
-            val scores = outputs[scrIdx] as Array<FloatArray>
-            val countArr = outputs[cntIdx] as FloatArray
+            var locFloats: FloatArray? = null
+            var cntVal = 0
+            val twoDTensors = ArrayList<Pair<Int, FloatArray>>()
 
-            val num = countArr[0].toInt().coerceIn(0, maxDet)
+            for (idx in 0 until outCount) {
+                val sh = interp.getOutputTensor(idx).shape()
+                val arr = readTensorAsFloats(interp, idx, buffers[idx]!!)
+                when {
+                    sh.size == 3 && sh[2] == 4 -> locFloats = arr
+                    sh.size == 1 && sh[0] == 1 -> cntVal = arr[0].toInt()
+                    sh.size == 2 -> twoDTensors.add(idx to arr)
+                }
+            }
+
+            val locs = locFloats ?: return DetectionResult(null, SystemClock.elapsedRealtime() - startMs, "ERR:noLoc")
+            if (twoDTensors.size < 2) return DetectionResult(null, SystemClock.elapsedRealtime() - startMs, "ERR:no2D")
+
+            val (idxA, arrA) = twoDTensors[0]
+            val (idxB, arrB) = twoDTensors[1]
+            val nameA = interp.getOutputTensor(idxA).name().lowercase()
+            val nameB = interp.getOutputTensor(idxB).name().lowercase()
+
+            val (classes, scores) = when {
+                nameA.contains("score") || nameB.contains("class") || nameB.contains("categor") -> arrB to arrA
+                nameB.contains("score") || nameA.contains("class") || nameA.contains("categor") -> arrA to arrB
+                else -> {
+                    val aIsScores = arrA.all { it in 0f..1.001f } &&
+                        (arrA.size < 2 || arrA[0] >= arrA[1]) &&
+                        arrB.any { it > 1.01f }
+                    if (aIsScores) arrB to arrA else arrA to arrB
+                }
+            }
+
+            val maxDet = minOf(classes.size, scores.size, locs.size / 4)
+            val num = if (cntVal > 0) cntVal.coerceIn(0, maxDet) else maxDet
             var best: Detection? = null
 
             for (i in 0 until num) {
-                val cls = classes[0][i].toInt()
-                val score = scores[0][i]
+                val cls = classes[i].toInt()
+                val score = scores[i]
                 if (cls == 0 && score >= 0.35f) {
-                    var ymin = locations[0][i][0]
-                    var xmin = locations[0][i][1]
-                    var ymax = locations[0][i][2]
-                    var xmax = locations[0][i][3]
+                    var ymin = locs[i * 4 + 0]
+                    var xmin = locs[i * 4 + 1]
+                    var ymax = locs[i * 4 + 2]
+                    var xmax = locs[i * 4 + 3]
                     if (ymax > 2f || xmax > 2f) {
                         ymin /= inputHeight
                         ymax /= inputHeight
